@@ -1,0 +1,343 @@
+# Shadow Launcher — single-file build.
+# Engine: Amethyst-Android (AngelAuraMC, LGPL-3.0) — https://github.com/AngelAuraMC/Amethyst-Android
+# This file contains ALL of Shadow's modifications (patch + new classes + generated sounds/icons).
+name: Build Shadow Launcher
+
+on:
+  workflow_dispatch:
+
+env:
+  # Pinned upstream commit the patch was written against.
+  AMETHYST_COMMIT: 9423d6054115767b56de7ed0b83ed18fc1eba3c2
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Fetch Amethyst-Android (engine, pinned)
+        run: |
+          git clone https://github.com/AngelAuraMC/Amethyst-Android.git engine
+          cd engine
+          git checkout "$AMETHYST_COMMIT"
+          git submodule update --init --recursive
+
+      - name: Create Shadow overlay files
+        run: |
+          mkdir -p shadow/overlay/java shadow/overlay/res/values
+          cat > shadow/patch.py <<'SHADOW_PATCH_EOF'
+          #!/usr/bin/env python3
+          """Applies the Shadow Launcher overlay on top of a pinned Amethyst-Android checkout.
+          Every edit asserts its anchor, so an upstream change fails loudly instead of silently."""
+          import os, re, shutil, sys
+
+          ROOT = os.path.abspath(sys.argv[1])
+          HERE = os.path.dirname(os.path.abspath(__file__))
+          SOURCE_URL = os.environ.get("SHADOW_SOURCE_URL", "https://github.com/YOUR_NAME/shadow-launcher")
+          APP = os.path.join(ROOT, "app_pojavlauncher")
+          MAIN = os.path.join(APP, "src/main")
+          JAVA = os.path.join(MAIN, "java/net/kdt/pojavlaunch")
+          RES = os.path.join(MAIN, "res")
+
+          def rd(p): return open(p, encoding="utf-8").read()
+          def wr(p, s): open(p, "w", encoding="utf-8").write(s)
+          def sub_once(text, old, new, what):
+              assert old in text, f"anchor not found: {what}"
+              return text.replace(old, new, 1)
+
+          # 1) identity: package id + app name
+          p = os.path.join(APP, "build.gradle"); s = rd(p)
+          assert "org.angelauramc.amethyst" in s
+          s = s.replace("org.angelauramc.amethyst", "com.shadow.launcher")
+          s, n = re.subn(r'(resValue\s+"string",\s+"app_(?:short_)?name",\s+)"[^"]*"', r'\1"Shadow Launcher"', s)
+          assert n >= 4, "app_name resValues"
+          wr(p, s)
+
+          # 2) landscape launcher
+          p = os.path.join(MAIN, "AndroidManifest.xml"); s = rd(p)
+          s = sub_once(s,
+              'android:name=".LauncherActivity"\n            android:label="@string/app_short_name"',
+              'android:name=".LauncherActivity"\n            android:screenOrientation="sensorLandscape"\n            android:label="@string/app_short_name"', "LauncherActivity")
+          s = sub_once(s,
+              'android:name=".TestStorageActivity"\n            android:exported="true"',
+              'android:name=".TestStorageActivity"\n            android:screenOrientation="sensorLandscape"\n            android:exported="true"', "TestStorageActivity")
+          wr(p, s)
+
+          # 3) Shadow colors
+          p = os.path.join(RES, "values/colors.xml"); s = rd(p)
+          for name, val in {"minebutton_color": "#2f7bff", "background_app": "#070c16",
+                            "background_overlay": "#1c2a44", "background_status_bar": "#04070d",
+                            "background_bottom_bar": "#070c16"}.items():
+              s, n = re.subn(r'(<color name="%s">)[^<]*(</color>)' % name, r'\g<1>%s\g<2>' % val, s)
+              assert n == 1, f"color {name}"
+          wr(p, s)
+
+          # 4) new Java classes + strings + sounds
+          for f in ("ShadowSfx.java", "ShadowCredits.java"):
+              shutil.copy(os.path.join(HERE, "overlay/java", f), os.path.join(JAVA, f))
+          s = rd(os.path.join(HERE, "overlay/res/values/shadow_strings.xml")).replace("@SOURCE_URL@", SOURCE_URL)
+          wr(os.path.join(RES, "values/shadow_strings.xml"), s)
+          os.makedirs(os.path.join(RES, "raw"), exist_ok=True)
+          for f in os.listdir(os.path.join(HERE, "overlay/res/raw")):
+              shutil.copy(os.path.join(HERE, "overlay/res/raw", f), os.path.join(RES, "raw", f))
+
+          # 5) click sounds on the two custom button classes
+          CLICK = ('\n\t@Override\n\tpublic boolean performClick() {\n'
+                   '\t\tShadowSfx.play(getContext(), getId() == R.id.play_button ? ShadowSfx.LAUNCH : ShadowSfx.CLICK);\n'
+                   '\t\treturn super.performClick();\n\t}\n')
+          for f in ("MineButton.java", "LauncherMenuButton.java"):
+              p = os.path.join(MAIN, "java/com/kdt/mcgui", f); s = rd(p)
+              s = sub_once(s, "import net.kdt.pojavlaunch.R;", "import net.kdt.pojavlaunch.R;\nimport net.kdt.pojavlaunch.ShadowSfx;", f + " import")
+              i = s.rstrip().rfind("}")
+              s = s[:i] + CLICK + "}\n"
+              wr(p, s)
+
+          # 6) credits button in the main menu — patches EVERY fragment_launcher.xml variant (layout, layout-land, ...)
+          BTN = ('\n\n<com.kdt.mcgui.LauncherMenuButton\n    android:id="@+id/shadow_credits_button"\n'
+                 '    style="@style/LauncherMenuButton.Universal"\n    android:layout_width="match_parent"\n'
+                 '    android:drawableStart="@android:drawable/ic_menu_info_details"\n'
+                 '    android:text="@string/shadow_credits_button"\n'
+                 '    app:layout_constraintTop_toBottomOf="@id/open_files_button" />')
+          ANCHOR = 'app:layout_constraintTop_toBottomOf="@id/share_logs_button" />'
+          variants = [d for d in os.listdir(RES) if d.startswith("layout") and
+                      os.path.isfile(os.path.join(RES, d, "fragment_launcher.xml"))]
+          assert variants, "no fragment_launcher.xml found"
+          for d in variants:
+              p = os.path.join(RES, d, "fragment_launcher.xml"); s = rd(p)
+              assert s.count(ANCHOR) == 1, f"menu anchor in {d}"
+              wr(p, s.replace(ANCHOR, ANCHOR + BTN, 1))
+          print("layout variants patched:", variants)
+          p = os.path.join(JAVA, "fragments/MainMenuFragment.java"); s = rd(p)
+          s = sub_once(s, "import android.widget.Button;", "import android.widget.Button;\nimport net.kdt.pojavlaunch.ShadowCredits;", "fragment import")
+          s = sub_once(s, "Button mOpenDirectoryButton = view.findViewById(R.id.open_files_button);",
+              "Button mOpenDirectoryButton = view.findViewById(R.id.open_files_button);\n"
+              "        view.findViewById(R.id.shadow_credits_button).setOnClickListener(v -> ShadowCredits.show(requireActivity()));", "fragment hook")
+          wr(p, s)
+
+          # 7) icons
+          ic = os.path.join(HERE, "overlay/icons")
+          if os.path.isdir(ic):
+              for d in os.listdir(ic):
+                  dst = os.path.join(RES, d)
+                  if os.path.isdir(dst):
+                      for f in os.listdir(os.path.join(ic, d)):
+                          shutil.copy(os.path.join(ic, d, f), os.path.join(dst, f))
+          print("Shadow patch applied OK")
+          SHADOW_PATCH_EOF
+          cat > shadow/gen_assets.py <<'SHADOW_ASSETS_EOF'
+          """Generates Shadow Launcher's original sounds and icons (no binary files needed in the repo)."""
+          import os, sys, wave
+          import numpy as np
+          from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+          OUT = os.path.abspath(sys.argv[1])
+          SR = 44100
+
+          def tone(f, dur, d=7.0, h=(1, 0.35, 0.12)):
+              n = int(dur * SR); t = np.arange(n) / SR
+              s = sum(a * np.sin(2 * np.pi * f * (i + 1) * t) for i, a in enumerate(h))
+              e = np.exp(-d * t / dur); at = max(1, int(0.004 * SR)); e[:at] *= np.linspace(0, 1, at)
+              return s * e
+
+          def mix(parts, total):
+              out = np.zeros(int(total * SR))
+              for off, s in parts:
+                  i = int(off * SR); out[i:i + len(s)] += s[:len(out) - i]
+              return out
+
+          def save(name, x, peak=0.62):
+              x = x / np.max(np.abs(x)) * peak
+              k = int(0.006 * SR); x[-k:] *= np.linspace(1, 0, k)
+              os.makedirs(f"{OUT}/res/raw", exist_ok=True)
+              w = wave.open(f"{OUT}/res/raw/{name}.wav", "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR)
+              w.writeframes((x * 32767).astype("<i2").tobytes()); w.close()
+
+          save("shadow_click", tone(2600, 0.05, d=9, h=(1, 0.25)))
+          n = int(1.1 * SR); t = np.arange(n) / SR
+          sweep = np.sin(2 * np.pi * np.cumsum(np.linspace(220, 1900, n)) / SR) * np.linspace(0, 1, n) ** 1.5 * 0.5
+          noise = np.convolve(np.random.default_rng(7).standard_normal(n), np.ones(40) / 40, "same") * np.linspace(0, 1, n) ** 2 * 0.25
+          base = (sweep + noise) * np.exp(-((t - 0.85) / 0.35).clip(0) * 3)
+          chime = mix([(0.8, tone(1318, 0.3, d=5)), (0.86, tone(1760, 0.3, d=5)), (0.92, tone(2637, 0.4, d=4, h=(1, .2)))], 1.3)
+          x = np.zeros(len(chime)); x[:n] += base; x += chime * 0.9
+          save("shadow_launch", x)
+
+          # ---- icon: dark tile, blue glow, white "S"
+          def make(size, fg_only=False):
+              S = 1024
+              img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+              if not fg_only:
+                  img.paste((7, 12, 22, 255), (0, 0, S, S))
+              glow = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+              ImageDraw.Draw(glow).ellipse((S*.2, S*.2, S*.8, S*.8), fill=(47, 123, 255, 200))
+              glow = glow.filter(ImageFilter.GaussianBlur(S * .08))
+              img = Image.alpha_composite(img, glow)
+              try: font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", int(S * .52))
+              except Exception: font = ImageFont.load_default()
+              d = ImageDraw.Draw(img)
+              d.text((S / 2, S / 2), "S", font=font, fill=(255, 255, 255, 255), anchor="mm")
+              return img.resize((size, size), Image.LANCZOS)
+
+          for dens, m in {"mdpi": 1, "hdpi": 1.5, "xhdpi": 2, "xxhdpi": 3, "xxxhdpi": 4}.items():
+              o = f"{OUT}/icons/mipmap-{dens}"; os.makedirs(o, exist_ok=True)
+              L, F = int(48 * m), int(108 * m)
+              legacy = make(L); legacy.save(f"{o}/ic_launcher.webp", quality=92)
+              mask = Image.new("L", (L, L), 0); ImageDraw.Draw(mask).ellipse((0, 0, L - 1, L - 1), fill=255)
+              rnd = Image.new("RGBA", (L, L), (0, 0, 0, 0)); rnd.paste(legacy, (0, 0), mask); rnd.save(f"{o}/ic_launcher_round.webp", quality=92)
+              fg = Image.new("RGBA", (F, F), (0, 0, 0, 0)); k = int(F * .62); ic = make(k, True)
+              fg.paste(ic, ((F - k) // 2, (F - k) // 2), ic); fg.save(f"{o}/ic_launcher_foreground.webp", quality=92)
+              Image.new("RGBA", (F, F), (7, 12, 22, 255)).save(f"{o}/ic_launcher_background.webp", quality=92)
+          print("assets generated")
+          SHADOW_ASSETS_EOF
+          cat > shadow/overlay/java/ShadowSfx.java <<'SHADOW_SFX_EOF'
+          package net.kdt.pojavlaunch;
+
+          import android.content.Context;
+          import android.media.AudioAttributes;
+          import android.media.SoundPool;
+
+          /**
+           * Shadow Launcher UI sounds (click / launch).
+           * Sounds are original work by @RF_Y7. Loaded lazily, fails silently.
+           */
+          public final class ShadowSfx {
+              public static final int CLICK = 0;
+              public static final int LAUNCH = 1;
+
+              private static SoundPool sPool;
+              private static final int[] sIds = new int[2];
+
+              private ShadowSfx() {}
+
+              private static synchronized void ensure(Context ctx) {
+                  if (sPool != null) return;
+                  Context app = ctx.getApplicationContext();
+                  AudioAttributes attrs = new AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                          .build();
+                  sPool = new SoundPool.Builder().setMaxStreams(3).setAudioAttributes(attrs).build();
+                  sIds[CLICK] = sPool.load(app, R.raw.shadow_click, 1);
+                  sIds[LAUNCH] = sPool.load(app, R.raw.shadow_launch, 1);
+              }
+
+              public static void play(Context ctx, int which) {
+                  if (ctx == null) return;
+                  try {
+                      ensure(ctx);
+                      sPool.play(sIds[which], 0.7f, 0.7f, 1, 0, 1f);
+                  } catch (Throwable ignored) {
+                      // sound must never break the UI
+                  }
+              }
+          }
+          SHADOW_SFX_EOF
+          cat > shadow/overlay/java/ShadowCredits.java <<'SHADOW_CREDITS_EOF'
+          package net.kdt.pojavlaunch;
+
+          import android.app.Activity;
+          import android.text.method.LinkMovementMethod;
+          import android.widget.TextView;
+
+          import androidx.appcompat.app.AlertDialog;
+          import androidx.core.text.HtmlCompat;
+
+          /** Shows the rights / licenses dialog of Shadow Launcher. */
+          public final class ShadowCredits {
+              private ShadowCredits() {}
+
+              public static void show(Activity activity) {
+                  AlertDialog dialog = new AlertDialog.Builder(activity)
+                          .setTitle(R.string.shadow_credits_title)
+                          .setMessage(HtmlCompat.fromHtml(
+                                  activity.getString(R.string.shadow_credits_html),
+                                  HtmlCompat.FROM_HTML_MODE_COMPACT))
+                          .setPositiveButton(android.R.string.ok, null)
+                          .show();
+                  TextView msg = dialog.findViewById(android.R.id.message);
+                  if (msg != null) msg.setMovementMethod(LinkMovementMethod.getInstance());
+              }
+          }
+          SHADOW_CREDITS_EOF
+          cat > shadow/overlay/res/values/shadow_strings.xml <<'SHADOW_STRINGS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="shadow_credits_button">الحقوق والمصادر</string>
+              <string name="shadow_credits_title">الحقوق والتراخيص</string>
+              <string name="shadow_credits_html"><![CDATA[
+          <b>Shadow Launcher</b> — تصميم الواجهة والأصوات والأيقونة: <b>@RF_Y7</b><br/><br/>
+
+          <b>المحرك (الأساس):</b><br/>
+          Shadow مبني على <b>Amethyst-Android</b> © AngelAuraMC — رخصة <b>LGPL-3.0</b><br/>
+          <a href="https://github.com/AngelAuraMC/Amethyst-Android">github.com/AngelAuraMC/Amethyst-Android</a><br/>
+          وهو خليفة <b>PojavLauncher</b> © PojavLauncherTeam — <b>LGPL-3.0</b><br/>
+          <a href="https://github.com/PojavLauncherTeam/PojavLauncher">github.com/PojavLauncherTeam/PojavLauncher</a><br/>
+          وأصلهما <b>Boardwalk</b> © zhuowei.<br/><br/>
+
+          <b>الكود المصدري لهذه النسخة (مع التعديلات):</b><br/>
+          <a href="@SOURCE_URL@">@SOURCE_URL@</a><br/><br/>
+
+          <b>مكوّنات أخرى داخل المحرك:</b><br/>
+          • OpenJDK — GPLv2 + Classpath Exception<br/>
+          • LWJGL3 — BSD-3<br/>
+          • GL4ES (ptitSeb) — MIT<br/>
+          • MobileGlues (MobileGL-Dev) — LGPL-2.1<br/>
+          • Krypton Wrapper — MIT<br/>
+          • ANGLE — حقوق محفوظة لأصحابه<br/>
+          • Mesa 3D — MIT<br/>
+          • virglrenderer، libepoxy، bhook — MIT<br/>
+          • OpenAL-Soft — GPLv2 (+ oboe: Apache-2.0، pffft)<br/>
+          • SDL3 و sdl2-compat — zlib<br/>
+          • Android Support Libraries — Apache-2.0<br/>
+          • MCHeads — صور رؤوس اللاعبين<br/><br/>
+
+          <b>Minecraft</b> © Mojang Studios / Microsoft — علامة تجارية لأصحابها. Shadow غير تابع لهم ولا مدعوم منهم، واللعبة تحتاج نسخة أصلية.<br/><br/>
+
+          المودات (Modrinth / CurseForge) حقوقها لأصحابها وحسب رخصة كل مود. اللودرات (Fabric، Quilt، Forge، NeoForge، OptiFine) حقوقها لفرقها.
+          ]]></string>
+          </resources>
+          SHADOW_STRINGS_EOF
+          pip install pillow numpy -q
+          python3 shadow/gen_assets.py shadow/overlay
+
+      - name: Apply Shadow patch
+        env:
+          SHADOW_SOURCE_URL: https://github.com/${{ github.repository }}
+        run: python3 shadow/patch.py engine
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v3
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      # Same JRE source the upstream CI uses.
+      - name: Get JRE 8
+        uses: dawidd6/action-download-artifact@v9
+        with:
+          workflow: build.yml
+          path: engine/app_pojavlauncher/src/main/assets/components/jre
+          workflow_conclusion: completed
+          repo: AngelAuraMC/angelauramc-openjdk-build
+          branch: buildjre8
+          name: jre8-pojav
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+          gradle-version: "9.6.1"
+
+      - name: Run upstream scripts
+        working-directory: engine
+        run: ./scripts/languagelist_updater.sh
+
+      - name: Build APK
+        working-directory: engine
+        run: |
+          gradle :app_pojavlauncher:assembleDebug
+          mkdir -p ../out
+          cp app_pojavlauncher/build/outputs/apk/debug/app_pojavlauncher-debug.apk ../out/ShadowLauncher.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShadowLauncher-apk
+          path: out/ShadowLauncher.apk
