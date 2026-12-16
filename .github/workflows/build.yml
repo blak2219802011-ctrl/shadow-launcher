@@ -72,14 +72,14 @@ jobs:
                        "applicationIdSuffix '.debug'\n            debuggable false\n            minifyEnabled false", "debuggable")
           wr(p, s)
 
-          # 2) manifest: landscape launcher + no adb-backup of accounts/data
+          # 2) manifest: portrait launcher + no adb-backup of accounts/data
           p = os.path.join(MAIN, "AndroidManifest.xml"); s = rd(p)
           s = sub_once(s,
               'android:name=".LauncherActivity"\n            android:label="@string/app_short_name"',
-              'android:name=".LauncherActivity"\n            android:screenOrientation="sensorLandscape"\n            android:label="@string/app_short_name"', "LauncherActivity")
+              'android:name=".LauncherActivity"\n            android:screenOrientation="portrait"\n            android:label="@string/app_short_name"', "LauncherActivity")
           s = sub_once(s,
               'android:name=".TestStorageActivity"\n            android:exported="true"',
-              'android:name=".TestStorageActivity"\n            android:screenOrientation="sensorLandscape"\n            android:exported="true"', "TestStorageActivity")
+              'android:name=".TestStorageActivity"\n            android:screenOrientation="portrait"\n            android:exported="true"', "TestStorageActivity")
           s = sub_once(s, 'android:allowBackup="true"', 'android:allowBackup="false"', "allowBackup")
           wr(p, s)
 
@@ -87,16 +87,67 @@ jobs:
           p = os.path.join(RES, "values/colors.xml"); s = rd(p)
           for name, val in {"minebutton_color": "#2f7bff", "background_app": "#070c16",
                             "background_overlay": "#1c2a44", "background_status_bar": "#04070d",
-                            "background_bottom_bar": "#070c16"}.items():
+                            "background_bottom_bar": "#E6070C16"}.items():
               s, n = re.subn(r'(<color name="%s">)[^<]*(</color>)' % name, r'\g<1>%s\g<2>' % val, s)
               assert n == 1, f"color {name}"
+          wr(p, s)
+
+          # 3b) screen roots must not hide the launcher background (this is why a custom background never showed)
+          n_tr = 0
+          for d in os.listdir(RES):
+              if d.startswith("layout"):
+                  for f in os.listdir(os.path.join(RES, d)):
+                      if f.startswith("fragment_") and f.endswith(".xml"):
+                          fp = os.path.join(RES, d, f); t = rd(fp)
+                          if 'android:background="@color/background_app"' in t:
+                              wr(fp, t.replace('android:background="@color/background_app"', 'android:background="@android:color/transparent"')); n_tr += 1
+          assert n_tr >= 8, f"transparent roots: {n_tr}"
+
+          # 3c) engine menu buttons become rounded cards
+          p = os.path.join(RES, "values/styles.xml"); s = rd(p)
+          s = sub_once(s, '<style name="LauncherMenuButton" parent="Widget.AppCompat.Button">\n        <item name="android:background">?android:attr/selectableItemBackground</item>',
+                       '<style name="LauncherMenuButton" parent="Widget.AppCompat.Button">\n        <item name="android:background">@drawable/shadow_menu_btn</item>', "menu style")
+          wr(p, s)
+
+          # 3d) profile-icon picker: use the common gallery picker (GetContent) instead of OpenDocument, which many phones lack
+          p = os.path.join(JAVA, "utils/CropperUtils.java"); s = rd(p)
+          s = sub_once(s, "new ActivityResultContracts.OpenDocument()", "new ActivityResultContracts.GetContent()", "cropper contract")
+          s = sub_once(s, "        ActivityResultLauncher<String[]> realResultLauncher =\n                (ActivityResultLauncher<String[]>) resultLauncher;\n        realResultLauncher.launch(new String[]{\"image/*\"});",
+                       "        ActivityResultLauncher<String> realResultLauncher =\n                (ActivityResultLauncher<String>) resultLauncher;\n        realResultLauncher.launch(\"image/*\");", "cropper launch")
+          wr(p, s)
+
+          # 3e) enable the engine's native local/offline account flow even when no Microsoft account exists
+          # The upstream UI gated local login behind hasOnlineProfile() in two places. The account
+          # model and launch pipeline already support local accounts (accessToken="0"); remove only
+          # those UI gates and keep the existing validation, persistence, and account selector.
+          p = os.path.join(JAVA, "fragments/SelectAuthFragment.java"); s = rd(p)
+          s = sub_once(s,
+              "import static net.kdt.pojavlaunch.Tools.hasNoOnlineProfileDialog;\n\n",
+              "", "offline auth select import")
+          s = sub_once(s,
+              "mLocalButton.setOnClickListener(v -> hasNoOnlineProfileDialog(requireActivity(), () -> Tools.swapFragment(requireActivity(), LocalLoginFragment.class, LocalLoginFragment.TAG, null)));",
+              "mLocalButton.setOnClickListener(v -> Tools.swapFragment(requireActivity(), LocalLoginFragment.class, LocalLoginFragment.TAG, null));",
+              "allow local account selection")
+          wr(p, s)
+
+          p = os.path.join(JAVA, "fragments/LocalLoginFragment.java"); s = rd(p)
+          s = sub_once(s,
+              "import static net.kdt.pojavlaunch.Tools.hasOnlineProfile;\n\n",
+              "", "offline login profile-check import")
+          s = sub_once(s,
+              "        // This is overkill but meh\n"
+              "        if (!hasOnlineProfile()){\n"
+              "            Tools.swapFragment(requireActivity(), MainMenuFragment.class, MainMenuFragment.TAG, null);\n"
+              "        }\n",
+              "", "allow local account without Microsoft account")
           wr(p, s)
 
           # 4) new Java classes, drawable, strings, sounds
           for f in os.listdir(os.path.join(HERE, "overlay/java")):
               shutil.copy(os.path.join(HERE, "overlay/java", f), os.path.join(JAVA, f))
           os.makedirs(os.path.join(RES, "drawable"), exist_ok=True)
-          shutil.copy(os.path.join(HERE, "overlay/res/drawable/shadow_bg.xml"), os.path.join(RES, "drawable/shadow_bg.xml"))
+          for f in os.listdir(os.path.join(HERE, "overlay/res/drawable")):
+              shutil.copy(os.path.join(HERE, "overlay/res/drawable", f), os.path.join(RES, "drawable", f))
           s = rd(os.path.join(HERE, "overlay/res/values/shadow_strings.xml")).replace("@SOURCE_URL@", SOURCE_URL)
           wr(os.path.join(RES, "values/shadow_strings.xml"), s)
           os.makedirs(os.path.join(RES, "raw"), exist_ok=True)
@@ -123,19 +174,29 @@ jobs:
               "        ShadowShine.entrance(findViewById(R.id.container_fragment));", "setContentView")
           i = s.rstrip().rfind("}")
           s = s[:i] + ('\n    @Override\n    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {\n'
-                       '        ShadowSfx.onTouch(this, ev);\n        return super.dispatchTouchEvent(ev);\n    }\n') + "}\n"
+                       '        ShadowSfx.onTouch(this, ev);\n        boolean handled = super.dispatchTouchEvent(ev);\n'
+                       '        ShadowShine.touchRipple(this, ev);\n        return handled;\n    }\n') + "}\n"
           wr(p, s)
 
           # 7) main-menu buttons (credits + background) in EVERY fragment_launcher.xml variant
-          def _btn(bid, icon, text, above):
-              return ('\n\n<com.kdt.mcgui.LauncherMenuButton\n    android:id="@+id/%s"\n'
-                      '    style="@style/LauncherMenuButton.Universal"\n    android:layout_width="match_parent"\n'
-                      '    android:drawableStart="%s"\n    android:text="@string/%s"\n'
-                      '    app:layout_constraintTop_toBottomOf="@id/%s" />') % (bid, icon, text, above)
-          BTN = (_btn("shadow_tune_button", "@android:drawable/ic_menu_manage", "shadow_tune_button", "open_files_button")
-                 + _btn("shadow_mods_button", "@android:drawable/ic_menu_add", "shadow_mods_button", "shadow_tune_button")
-                 + _btn("shadow_bg_button", "@android:drawable/ic_menu_gallery", "shadow_bg_button", "shadow_mods_button")
-                 + _btn("shadow_credits_button", "@android:drawable/ic_menu_info_details", "shadow_credits_button", "shadow_bg_button"))
+          def _tile(bid, acc, icon, title, sub, above):
+              return ('\n\n<LinearLayout\n    android:id="@+id/' + bid + '"\n    android:layout_width="match_parent"\n    android:layout_height="wrap_content"\n'
+                      '    android:layout_marginStart="8dp"\n    android:layout_marginEnd="8dp"\n    android:layout_marginTop="6dp"\n    android:layout_marginBottom="2dp"\n'
+                      '    android:background="@drawable/shadow_tile_' + acc + '"\n    android:clickable="true"\n    android:focusable="true"\n    android:gravity="center_vertical"\n'
+                      '    android:minHeight="64dp"\n    android:orientation="horizontal"\n    android:padding="12dp"\n'
+                      '    app:layout_constraintTop_toBottomOf="@id/' + above + '">\n'
+                      '    <ImageView\n        android:id="@+id/' + bid.replace("_button", "_icon") + '"\n        android:layout_width="42dp"\n        android:layout_height="42dp"\n'
+                      '        android:background="@drawable/shadow_badge_' + acc + '"\n        android:importantForAccessibility="no"\n        android:padding="9dp"\n'
+                      '        android:src="@drawable/' + icon + '" />\n'
+                      '    <LinearLayout\n        android:layout_width="0dp"\n        android:layout_height="wrap_content"\n        android:layout_marginStart="12dp"\n        android:layout_weight="1"\n        android:orientation="vertical">\n'
+                      '        <TextView\n            android:layout_width="wrap_content"\n            android:layout_height="wrap_content"\n            android:text="@string/' + title + '"\n'
+                      '            android:textColor="#FFFFFF"\n            android:textSize="15sp"\n            android:textStyle="bold" />\n'
+                      '        <TextView\n            android:layout_width="wrap_content"\n            android:layout_height="wrap_content"\n            android:layout_marginTop="2dp"\n            android:text="@string/' + sub + '"\n'
+                      '            android:textColor="#9DB2D6"\n            android:textSize="11sp" />\n    </LinearLayout>\n</LinearLayout>')
+          BTN = (_tile("shadow_tune_button", "tune", "shadow_ic_tune", "shadow_tune_button", "shadow_tune_sub", "open_files_button")
+                 + _tile("shadow_mods_button", "mods", "shadow_ic_bolt", "shadow_mods_button", "shadow_mods_sub", "shadow_tune_button")
+                 + _tile("shadow_bg_button", "bg", "shadow_ic_image", "shadow_bg_button", "shadow_bg_sub", "shadow_mods_button")
+                 + _tile("shadow_credits_button", "credits", "shadow_ic_info", "shadow_credits_button", "shadow_credits_sub", "shadow_bg_button"))
           ANCHOR = 'app:layout_constraintTop_toBottomOf="@id/share_logs_button" />'
           variants = [d for d in os.listdir(RES) if d.startswith("layout") and
                       os.path.isfile(os.path.join(RES, d, "fragment_launcher.xml"))]
@@ -149,13 +210,18 @@ jobs:
           p = os.path.join(JAVA, "fragments/MainMenuFragment.java"); s = rd(p)
           s = sub_once(s, "import android.widget.Button;",
               "import android.widget.Button;\nimport net.kdt.pojavlaunch.ShadowCredits;\nimport net.kdt.pojavlaunch.ShadowMods;\nimport net.kdt.pojavlaunch.ShadowShine;\nimport net.kdt.pojavlaunch.ShadowTheme;\nimport net.kdt.pojavlaunch.ShadowTune;", "fragment imports")
+          def _bind(n, kind, call):
+              return ("        ShadowShine.bindTile(view.findViewById(R.id.shadow_%s_button), view.findViewById(R.id.shadow_%s_icon), %d, () -> %s);\n" % (n, n, kind, call))
           s = sub_once(s, "Button mOpenDirectoryButton = view.findViewById(R.id.open_files_button);",
               "Button mOpenDirectoryButton = view.findViewById(R.id.open_files_button);\n"
-              "        view.findViewById(R.id.shadow_credits_button).setOnClickListener(v -> ShadowCredits.show(requireActivity()));\n"
-              "        view.findViewById(R.id.shadow_bg_button).setOnClickListener(v -> ShadowTheme.showMenu(requireActivity()));\n"
-              "        view.findViewById(R.id.shadow_tune_button).setOnClickListener(v -> ShadowTune.run(requireActivity()));\n"
-              "        view.findViewById(R.id.shadow_mods_button).setOnClickListener(v -> ShadowMods.showMenu(requireActivity()));\n"
-              "        ShadowShine.attach(view.findViewById(R.id.play_button));", "fragment hook")
+              + _bind("tune", 0, "ShadowTune.run(requireActivity())")
+              + _bind("mods", 1, "ShadowMods.showMenu(requireActivity())")
+              + _bind("bg", 2, "ShadowTheme.showMenu(requireActivity())")
+              + _bind("credits", 3, "ShadowCredits.show(requireActivity())")
+              + "        ShadowShine.attach(view.findViewById(R.id.play_button));\n"
+              "        ShadowShine.stagger(view.findViewById(R.id.share_logs_button), view.findViewById(R.id.open_files_button),"
+              " view.findViewById(R.id.shadow_tune_button), view.findViewById(R.id.shadow_mods_button),"
+              " view.findViewById(R.id.shadow_bg_button), view.findViewById(R.id.shadow_credits_button));", "fragment hook")
           wr(p, s)
 
           # 7b) in-game performance bar
@@ -174,6 +240,8 @@ jobs:
                  '            android:title="@string/shadow_pref_hud_title"\n            android:summary="@string/shadow_pref_hud_summary" />\n'
                  '        <androidx.preference.SwitchPreferenceCompat\n            android:key="shadow_sounds"\n            android:defaultValue="true"\n'
                  '            android:title="@string/shadow_pref_sounds_title"\n            android:summary="@string/shadow_pref_sounds_summary" />\n'
+                 '        <androidx.preference.SwitchPreferenceCompat\n            android:key="shadow_fx"\n            android:defaultValue="true"\n'
+                 '            android:title="@string/shadow_pref_fx_title"\n            android:summary="@string/shadow_pref_fx_summary" />\n'
                  '        <androidx.preference.SwitchPreferenceCompat\n            android:key="shadow_haptics"\n            android:defaultValue="true"\n'
                  '            android:title="@string/shadow_pref_haptics_title"\n            android:summary="@string/shadow_pref_haptics_summary" />\n'
                  '    </PreferenceCategory>')
@@ -243,6 +311,20 @@ jobs:
           chime = mix([(0.8, tone(1318, 0.3, d=5)), (0.86, tone(1760, 0.3, d=5)), (0.92, tone(2637, 0.4, d=4, h=(1, .2)))], 1.3)
           x = np.zeros(len(chime)); x[:n] += base; x += chime * 0.9
           save("shadow_launch", x)
+
+
+          # soft pop for buttons
+          n = int(0.09 * SR); t = np.arange(n) / SR
+          pop = np.sin(2 * np.pi * np.cumsum(np.linspace(520, 980, n)) / SR) * np.exp(-t * 32) \
+                + 0.3 * np.sin(2 * np.pi * np.cumsum(np.linspace(1040, 1960, n)) / SR) * np.exp(-t * 40)
+          save("shadow_pop", pop)
+          # success: two bright notes up
+          save("shadow_success", mix([(0.0, tone(1047, 0.22, d=6)), (0.11, tone(1568, 0.32, d=5, h=(1, .3, .1)))], 0.5))
+          # error: soft low descending double buzz
+          n = int(0.28 * SR); t = np.arange(n) / SR
+          er = np.sin(2 * np.pi * np.cumsum(np.linspace(260, 150, n)) / SR)
+          er = (er + 0.35 * np.sign(er)) * np.exp(-t * 7) * (0.6 + 0.4 * np.sign(np.sin(2 * np.pi * 22 * t)))
+          save("shadow_error", er)
 
           # ---- icon: dark tile, blue glow, white "S"
           def make(size, fg_only=False):
@@ -575,8 +657,10 @@ jobs:
                           }
                       }
                       final String text = report.toString() + (ok > 0 ? "\nشغّل اللعبة بنفس الملف الشخصي." : "");
+                      final boolean good = ok > 0;
                       a.runOnUiThread(() -> {
                           progress.dismiss();
+                          ShadowSfx.play(a, good ? ShadowSfx.SUCCESS : ShadowSfx.ERROR);
                           info(a, title, text);
                       });
                   }).start();
@@ -667,32 +751,35 @@ jobs:
           import android.app.Activity;
           import android.content.Context;
           import android.media.AudioAttributes;
+          import android.media.AudioManager;
           import android.media.SoundPool;
           import android.view.HapticFeedbackConstants;
           import android.view.MotionEvent;
+          import android.widget.Toast;
 
           import androidx.preference.PreferenceManager;
 
           /**
            * Shadow Launcher UI sounds + touch feedback (mouse-click feel).
            * Sounds are original work by @RF_Y9. Everything fails silently so it can never break the UI.
+           * Sounds use the GAME/media stream, so they follow the media volume even when the phone is on silent.
            */
           public final class ShadowSfx {
-              public static final int TAP = 0, LAUNCH = 1, START = 2;
-              private static final float[] VOLUME = {0.55f, 0.85f, 0.65f};
+              public static final int TAP = 0, LAUNCH = 1, START = 2, BUTTON = 3, SUCCESS = 4, ERROR = 5;
+              private static final float[] VOLUME = {0.7f, 0.9f, 0.75f, 0.8f, 0.85f, 0.8f};
 
               private static SoundPool sPool;
-              private static final int[] sIds = new int[3];
-              private static final boolean[] sLoaded = new boolean[3];
+              private static final int[] sIds = new int[6];
+              private static boolean sZeroWarned;
               private static boolean sStartPending;
 
               private ShadowSfx() {}
 
-              private static boolean enabled(Context ctx, String key) {
+              static boolean enabled(Context ctx, String key, boolean def) {
                   try {
-                      return PreferenceManager.getDefaultSharedPreferences(ctx).getBoolean(key, true);
+                      return PreferenceManager.getDefaultSharedPreferences(ctx).getBoolean(key, def);
                   } catch (Throwable t) {
-                      return true;
+                      return def;
                   }
               }
 
@@ -700,31 +787,36 @@ jobs:
                   if (sPool != null) return;
                   Context app = ctx.getApplicationContext();
                   AudioAttributes attrs = new AudioAttributes.Builder()
-                          .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                          .setUsage(AudioAttributes.USAGE_GAME)
                           .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                           .build();
                   SoundPool pool = new SoundPool.Builder().setMaxStreams(4).setAudioAttributes(attrs).build();
                   pool.setOnLoadCompleteListener((p, id, status) -> {
-                      if (status != 0) return;
-                      for (int i = 0; i < sIds.length; i++) if (sIds[i] == id) sLoaded[i] = true;
-                      if (id == sIds[START] && sStartPending) {
-                          sStartPending = false;
-                          p.play(id, VOLUME[START], VOLUME[START], 1, 0, 1f);
+                      synchronized (ShadowSfx.class) { // waits until ensure() has stored the ids
+                          if (status == 0 && id == sIds[START] && sStartPending) {
+                              sStartPending = false;
+                              p.play(id, VOLUME[START], VOLUME[START], 1, 0, 1f);
+                          }
                       }
                   });
                   sIds[TAP] = pool.load(app, R.raw.shadow_click, 1);
                   sIds[LAUNCH] = pool.load(app, R.raw.shadow_launch, 1);
                   sIds[START] = pool.load(app, R.raw.shadow_start, 1);
+                  sIds[BUTTON] = pool.load(app, R.raw.shadow_pop, 1);
+                  sIds[SUCCESS] = pool.load(app, R.raw.shadow_success, 1);
+                  sIds[ERROR] = pool.load(app, R.raw.shadow_error, 1);
                   sPool = pool;
               }
 
               public static void play(Context ctx, int which) {
                   if (ctx == null) return;
                   try {
-                      if (!enabled(ctx, "shadow_sounds")) return;
+                      if (!enabled(ctx, "shadow_sounds", true)) return;
                       ensure(ctx);
-                      if (sLoaded[which]) sPool.play(sIds[which], VOLUME[which], VOLUME[which], 1, 0, 1f);
-                      else if (which == START) sStartPending = true;
+                      int stream = sPool.play(sIds[which], VOLUME[which], VOLUME[which], 1, 0, 1f);
+                      if (stream == 0 && which == START) {
+                          synchronized (ShadowSfx.class) { sStartPending = true; } // not loaded yet: play when ready
+                      }
                   } catch (Throwable ignored) {
                       // sound must never break the UI
                   }
@@ -735,8 +827,22 @@ jobs:
                   try {
                       if (ev.getActionMasked() != MotionEvent.ACTION_DOWN) return;
                       play(a, TAP);
-                      if (enabled(a, "shadow_haptics")) {
+                      warnIfMuted(a);
+                      if (enabled(a, "shadow_haptics", true)) {
                           a.getWindow().getDecorView().performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                      }
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              /** One-time hint: the media volume is 0, so no UI sound can be heard. */
+              private static void warnIfMuted(Activity a) {
+                  if (sZeroWarned) return;
+                  try {
+                      AudioManager am = (AudioManager) a.getSystemService(Context.AUDIO_SERVICE);
+                      if (am != null && am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+                          sZeroWarned = true;
+                          Toast.makeText(a, R.string.shadow_sound_zero, Toast.LENGTH_LONG).show();
                       }
                   } catch (Throwable ignored) {
                   }
@@ -746,7 +852,11 @@ jobs:
           cat > shadow/overlay/java/ShadowShine.java <<'SHADOW_SHADOWSHINE_EOF'
           package net.kdt.pojavlaunch;
 
+          import android.animation.ObjectAnimator;
+          import android.animation.PropertyValuesHolder;
           import android.animation.ValueAnimator;
+          import android.widget.ImageView;
+          import android.view.animation.AccelerateDecelerateInterpolator;
           import android.graphics.Canvas;
           import android.graphics.ColorFilter;
           import android.graphics.LinearGradient;
@@ -755,7 +865,12 @@ jobs:
           import android.graphics.PixelFormat;
           import android.graphics.Rect;
           import android.graphics.Shader;
+          import android.app.Activity;
           import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.view.MotionEvent;
+          import android.widget.FrameLayout;
+          import androidx.preference.PreferenceManager;
           import android.view.View;
           import android.view.animation.DecelerateInterpolator;
           import android.view.animation.LinearInterpolator;
@@ -792,6 +907,104 @@ jobs:
                           .setInterpolator(new DecelerateInterpolator()).start();
               }
 
+              /** Makes a Shadow tile feel alive: press animation, click sound, and a looping icon animation. */
+              public static void bindTile(final View tile, final ImageView icon, final int kind, final Runnable action) {
+                  if (tile == null) return;
+                  tile.setOnTouchListener((v, e) -> {
+                      int a = e.getActionMasked();
+                      if (a == MotionEvent.ACTION_DOWN) {
+                          v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(90).start();
+                      } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                          v.animate().scaleX(1f).scaleY(1f).setDuration(140).start();
+                      }
+                      return false;
+                  });
+                  tile.setOnClickListener(v -> {
+                      ShadowSfx.play(v.getContext(), ShadowSfx.BUTTON);
+                      if (action != null) action.run();
+                  });
+                  if (icon != null) loopIcon(icon, kind);
+              }
+
+              private static void loopIcon(final ImageView icon, int kind) {
+                  float dp = icon.getResources().getDisplayMetrics().density;
+                  final ObjectAnimator a;
+                  switch (kind) {
+                      case 0: // gauge: gentle swing
+                          a = ObjectAnimator.ofFloat(icon, View.ROTATION, -14f, 14f);
+                          a.setDuration(1400);
+                          break;
+                      case 1: // bolt: pulse
+                          a = ObjectAnimator.ofPropertyValuesHolder(icon,
+                                  PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.2f),
+                                  PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.2f));
+                          a.setDuration(700);
+                          break;
+                      case 2: // image: float
+                          a = ObjectAnimator.ofFloat(icon, View.TRANSLATION_Y, -3f * dp, 3f * dp);
+                          a.setDuration(1600);
+                          break;
+                      default: // info: breathe
+                          a = ObjectAnimator.ofFloat(icon, View.ALPHA, 0.6f, 1f);
+                          a.setDuration(1200);
+                          break;
+                  }
+                  a.setRepeatCount(ValueAnimator.INFINITE);
+                  a.setRepeatMode(ValueAnimator.REVERSE);
+                  a.setInterpolator(new AccelerateDecelerateInterpolator());
+                  icon.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                      @Override public void onViewAttachedToWindow(View x) { if (!a.isStarted()) a.start(); }
+                      @Override public void onViewDetachedFromWindow(View x) { a.cancel(); }
+                  });
+                  if (icon.isAttachedToWindow()) a.start();
+              }
+
+              /** Menu buttons slide/fade in one after another. */
+              public static void stagger(View... views) {
+                  int i = 0;
+                  for (View v : views) {
+                      if (v == null) continue;
+                      float dp = v.getResources().getDisplayMetrics().density;
+                      v.setAlpha(0f);
+                      v.setTranslationY(16f * dp);
+                      v.animate().alpha(1f).translationY(0f).setStartDelay(70L * i).setDuration(320)
+                              .setInterpolator(new DecelerateInterpolator()).start();
+                      i++;
+                  }
+              }
+
+              /** A small light ring that expands where the finger touches. Toggle: Settings > Shadow. */
+              public static void touchRipple(Activity a, MotionEvent ev) {
+                  try {
+                      if (ev.getActionMasked() != MotionEvent.ACTION_DOWN) return;
+                      if (!PreferenceManager.getDefaultSharedPreferences(a).getBoolean("shadow_fx", true)) return;
+                      final FrameLayout root = (FrameLayout) a.getWindow().getDecorView();
+                      float dp = a.getResources().getDisplayMetrics().density;
+                      int size = Math.round(46f * dp);
+                      final View ring = new View(a);
+                      GradientDrawable g = new GradientDrawable();
+                      g.setShape(GradientDrawable.OVAL);
+                      g.setStroke(Math.round(2f * dp), 0xCC9CC8FF);
+                      g.setColor(0x229CC8FF);
+                      ring.setBackground(g);
+                      ring.setClickable(false);
+                      ring.setFocusable(false);
+                      int[] loc = new int[2];
+                      root.getLocationOnScreen(loc);
+                      FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(size, size);
+                      lp.leftMargin = Math.round(ev.getRawX() - loc[0] - size / 2f);
+                      lp.topMargin = Math.round(ev.getRawY() - loc[1] - size / 2f);
+                      root.addView(ring, lp);
+                      ring.setScaleX(0.3f);
+                      ring.setScaleY(0.3f);
+                      ring.setAlpha(0.95f);
+                      ring.animate().scaleX(1.5f).scaleY(1.5f).alpha(0f).setDuration(320)
+                              .setInterpolator(new DecelerateInterpolator())
+                              .withEndAction(() -> root.removeView(ring)).start();
+                  } catch (Throwable ignored) {
+                  }
+              }
+
               private static final class ShineDrawable extends Drawable {
                   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
                   private final Matrix matrix = new Matrix();
@@ -812,7 +1025,7 @@ jobs:
                       float band = w * 0.32f;
                       if (shader == null || shaderWidth != band) {
                           shader = new LinearGradient(0, 0, band, 0,
-                                  new int[]{0x00FFFFFF, 0x66BFE0FF, 0x00FFFFFF}, null, Shader.TileMode.CLAMP);
+                                  new int[]{0x00FFFFFF, 0xAADDEEFF, 0x00FFFFFF}, null, Shader.TileMode.CLAMP);
                           shaderWidth = band;
                           paint.setShader(shader);
                       }
@@ -1027,9 +1240,11 @@ jobs:
                               + "\n• رام اللعبة: " + alloc + " MB"
                               + (weak ? "\n• وضع الأجهزة الضعيفة: مفعّل" : "")
                               + "\n\nهذا تقدير مبني على مواصفات جهازك. تقدر تغيّره من إعدادات الملف الشخصي.";
+                      ShadowSfx.play(a, ShadowSfx.SUCCESS);
                       new AlertDialog.Builder(a).setTitle("التحسين التلقائي").setMessage(msg)
                               .setPositiveButton(android.R.string.ok, null).show();
                   } catch (Throwable t) {
+                      ShadowSfx.play(a, ShadowSfx.ERROR);
                       new AlertDialog.Builder(a).setTitle("التحسين التلقائي")
                               .setMessage("تعذّر التحسين التلقائي. اختر ملفاً شخصياً أول ثم جرّب من جديد.")
                               .setPositiveButton(android.R.string.ok, null).show();
@@ -1043,6 +1258,11 @@ jobs:
               <string name="shadow_credits_button">الحقوق والمصادر</string>
               <string name="shadow_credits_title">الحقوق والتراخيص</string>
               <string name="shadow_tune_button">تحسين تلقائي</string>
+              <string name="shadow_tune_sub">يضبط المشغّل والرام حسب جهازك</string>
+              <string name="shadow_mods_sub">Sodium و Lithium و e4mc بنقرة</string>
+              <string name="shadow_bg_sub">اختر صورة من معرضك</string>
+              <string name="shadow_credits_sub">المصادر والتراخيص والمطوّر</string>
+              <string name="shadow_sound_zero">صوت الوسائط على صفر. ارفعه لتسمع أصوات Shadow.</string>
               <string name="shadow_mods_button">مودات Shadow (أداء + أونلاين)</string>
               <string name="shadow_pref_hud_title">شريط الأداء داخل اللعبة</string>
               <string name="shadow_pref_hud_summary">يعرض الرام وحرارة الجهاز أثناء اللعب. لا يعرض FPS.</string>
@@ -1056,7 +1276,9 @@ jobs:
               <string name="shadow_pref_lowend_title">وضع الأجهزة الضعيفة (رفع FPS)</string>
               <string name="shadow_pref_lowend_summary">يخفّض دقة اللعبة إلى 50% ويفعّل الأداء المستمر. يرجّع إعداداتك السابقة لمن تطفّيه.</string>
               <string name="shadow_pref_sounds_title">أصوات الواجهة</string>
-              <string name="shadow_pref_sounds_summary">صوت نقر مثل الماوس، وصوت تشغيل وفتح.</string>
+              <string name="shadow_pref_sounds_summary">صوت نقر مثل الماوس، وصوت تشغيل وفتح. تتبع صوت الوسائط حتى لو الجهاز على الصامت.</string>
+              <string name="shadow_pref_fx_title">تأثير اللمس</string>
+              <string name="shadow_pref_fx_summary">موجة ضوئية صغيرة تظهر مكان لمستك.</string>
               <string name="shadow_pref_haptics_title">اهتزاز اللمس</string>
               <string name="shadow_pref_haptics_summary">نبضة اهتزاز خفيفة مع كل لمسة.</string>
               <string name="shadow_credits_html"><![CDATA[
@@ -1095,7 +1317,61 @@ jobs:
           ]]></string>
           </resources>
           SHADOW_STRINGS_EOF
-          cat > shadow/overlay/res/drawable/shadow_bg.xml <<'SHADOW_BG_EOF'
+          cat > shadow/overlay/res/drawable/mine_button_background.xml <<'SHADOW_DRAWABLE_MINE_BUTTON_BACKGROUND_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <selector xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:state_pressed="true">
+                  <shape android:shape="rectangle">
+                      <gradient android:angle="90" android:startColor="#173A99" android:endColor="#2F7BFF" />
+                      <corners android:radius="10dp" />
+                      <stroke android:width="1dp" android:color="#9CC8FF" />
+                  </shape>
+              </item>
+              <item android:state_focused="true">
+                  <shape android:shape="rectangle">
+                      <gradient android:angle="270" android:startColor="#3C8CFF" android:endColor="#1F55C9" />
+                      <corners android:radius="10dp" />
+                      <stroke android:width="2dp" android:color="#CFE3FF" />
+                  </shape>
+              </item>
+              <item>
+                  <shape android:shape="rectangle">
+                      <gradient android:angle="270" android:startColor="#2F7BFF" android:endColor="#173A99" />
+                      <corners android:radius="10dp" />
+                      <stroke android:width="1dp" android:color="#4F8DFF" />
+                  </shape>
+              </item>
+          </selector>
+          SHADOW_DRAWABLE_MINE_BUTTON_BACKGROUND_EOF
+          cat > shadow/overlay/res/drawable/shadow_badge_bg.xml <<'SHADOW_DRAWABLE_SHADOW_BADGE_BG_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <gradient android:angle="315" android:startColor="#FF6FB1" android:endColor="#A83FD6" />
+              <corners android:radius="12dp" />
+          </shape>
+          SHADOW_DRAWABLE_SHADOW_BADGE_BG_EOF
+          cat > shadow/overlay/res/drawable/shadow_badge_credits.xml <<'SHADOW_DRAWABLE_SHADOW_BADGE_CREDITS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <gradient android:angle="315" android:startColor="#5BEBFF" android:endColor="#0F9FD1" />
+              <corners android:radius="12dp" />
+          </shape>
+          SHADOW_DRAWABLE_SHADOW_BADGE_CREDITS_EOF
+          cat > shadow/overlay/res/drawable/shadow_badge_mods.xml <<'SHADOW_DRAWABLE_SHADOW_BADGE_MODS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <gradient android:angle="315" android:startColor="#6BE79B" android:endColor="#1FAF5A" />
+              <corners android:radius="12dp" />
+          </shape>
+          SHADOW_DRAWABLE_SHADOW_BADGE_MODS_EOF
+          cat > shadow/overlay/res/drawable/shadow_badge_tune.xml <<'SHADOW_DRAWABLE_SHADOW_BADGE_TUNE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <gradient android:angle="315" android:startColor="#FFB86B" android:endColor="#FF7A18" />
+              <corners android:radius="12dp" />
+          </shape>
+          SHADOW_DRAWABLE_SHADOW_BADGE_TUNE_EOF
+          cat > shadow/overlay/res/drawable/shadow_bg.xml <<'SHADOW_DRAWABLE_SHADOW_BG_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
               <item>
@@ -1126,7 +1402,100 @@ jobs:
                   </shape>
               </item>
           </layer-list>
-          SHADOW_BG_EOF
+          SHADOW_DRAWABLE_SHADOW_BG_EOF
+          cat > shadow/overlay/res/drawable/shadow_ic_bolt.xml <<'SHADOW_DRAWABLE_SHADOW_IC_BOLT_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFF" android:pathData="M13,2L4,14h6l-1,8l9,-12h-6z" />
+          </vector>
+          SHADOW_DRAWABLE_SHADOW_IC_BOLT_EOF
+          cat > shadow/overlay/res/drawable/shadow_ic_image.xml <<'SHADOW_DRAWABLE_SHADOW_IC_IMAGE_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+                  android:pathData="M3,5h18v14H3z M5,7v10h14V7z" />
+              <path android:fillColor="#7FB2FF" android:pathData="M6,16l4,-5l3,3l2,-2l3,4z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M15.5,8.5a1.5,1.5 0 1,0 0.001,0z" />
+          </vector>
+          SHADOW_DRAWABLE_SHADOW_IC_IMAGE_EOF
+          cat > shadow/overlay/res/drawable/shadow_ic_info.xml <<'SHADOW_DRAWABLE_SHADOW_IC_INFO_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+                  android:pathData="M12,2a10,10 0 1,0 0.001,0z M11,10h2v7h-2z M11,7h2v2h-2z" />
+          </vector>
+          SHADOW_DRAWABLE_SHADOW_IC_INFO_EOF
+          cat > shadow/overlay/res/drawable/shadow_ic_tune.xml <<'SHADOW_DRAWABLE_SHADOW_IC_TUNE_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+                  android:pathData="M12,3a9,9 0 1,0 0,18a9,9 0 1,0 0,-18z M12,5a7,7 0 1,1 0,14a7,7 0 1,1 0,-14z" />
+              <path android:fillColor="#7FB2FF" android:pathData="M11,12.5 L17,7.5 L13,13.5 z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M12,11a1.5,1.5 0 1,0 0.001,0z" />
+          </vector>
+          SHADOW_DRAWABLE_SHADOW_IC_TUNE_EOF
+          cat > shadow/overlay/res/drawable/shadow_menu_btn.xml <<'SHADOW_DRAWABLE_SHADOW_MENU_BTN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#33FFFFFF">
+              <item>
+                  <inset android:insetLeft="8dp" android:insetRight="8dp" android:insetTop="4dp" android:insetBottom="4dp">
+                      <shape android:shape="rectangle">
+                          <solid android:color="#D9101A2E" />
+                          <corners android:radius="14dp" />
+                          <stroke android:width="1dp" android:color="#3358A6FF" />
+                      </shape>
+                  </inset>
+              </item>
+          </ripple>
+          SHADOW_DRAWABLE_SHADOW_MENU_BTN_EOF
+          cat > shadow/overlay/res/drawable/shadow_tile_bg.xml <<'SHADOW_DRAWABLE_SHADOW_TILE_BG_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#33FFFFFF">
+              <item>
+                  <shape android:shape="rectangle">
+                      <gradient android:angle="0" android:startColor="#44C56CF0" android:endColor="#E0101A2E" />
+                      <corners android:radius="16dp" />
+                      <stroke android:width="1dp" android:color="#99C56CF0" />
+                  </shape>
+              </item>
+          </ripple>
+          SHADOW_DRAWABLE_SHADOW_TILE_BG_EOF
+          cat > shadow/overlay/res/drawable/shadow_tile_credits.xml <<'SHADOW_DRAWABLE_SHADOW_TILE_CREDITS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#33FFFFFF">
+              <item>
+                  <shape android:shape="rectangle">
+                      <gradient android:angle="0" android:startColor="#4418DCFF" android:endColor="#E0101A2E" />
+                      <corners android:radius="16dp" />
+                      <stroke android:width="1dp" android:color="#9918DCFF" />
+                  </shape>
+              </item>
+          </ripple>
+          SHADOW_DRAWABLE_SHADOW_TILE_CREDITS_EOF
+          cat > shadow/overlay/res/drawable/shadow_tile_mods.xml <<'SHADOW_DRAWABLE_SHADOW_TILE_MODS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#33FFFFFF">
+              <item>
+                  <shape android:shape="rectangle">
+                      <gradient android:angle="0" android:startColor="#442ED573" android:endColor="#E0101A2E" />
+                      <corners android:radius="16dp" />
+                      <stroke android:width="1dp" android:color="#992ED573" />
+                  </shape>
+              </item>
+          </ripple>
+          SHADOW_DRAWABLE_SHADOW_TILE_MODS_EOF
+          cat > shadow/overlay/res/drawable/shadow_tile_tune.xml <<'SHADOW_DRAWABLE_SHADOW_TILE_TUNE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#33FFFFFF">
+              <item>
+                  <shape android:shape="rectangle">
+                      <gradient android:angle="0" android:startColor="#44FF9F43" android:endColor="#E0101A2E" />
+                      <corners android:radius="16dp" />
+                      <stroke android:width="1dp" android:color="#99FF9F43" />
+                  </shape>
+              </item>
+          </ripple>
+          SHADOW_DRAWABLE_SHADOW_TILE_TUNE_EOF
           pip install pillow numpy -q
           python3 shadow/gen_assets.py shadow/overlay
 
